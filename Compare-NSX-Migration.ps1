@@ -149,7 +149,7 @@
 
 .NOTES
     Requires NSX-Common.ps1 in the same folder.
-    Version : 1.7.0
+    Version : 1.7.1
     Changelog:
       1.0.0  Initial release.
       1.0.1  Fixed Build-Map: replaced $_ with $obj inside foreach loop ($_ is
@@ -313,6 +313,15 @@
              New-ObjectMap). IP sets are matched by Id, then by display_name
              (Import creates them with NSX-assigned Ids), and IP sets realized
              by NSX Policy are skipped like in Export.
+      1.7.1  Fix: the group comparison stopped the whole run with "does not
+             contain a method named 'op_Addition'" on a group whose
+             expression is a single NestedExpression: `$x = if (...) { @(...) }`
+             unrolls a one-element array into the object itself, and adding
+             the nested expressions to it then fails. Every such assignment
+             now uses `@(if (...) { ... })`, which also fixes a one-element
+             list counting as $null in Windows PowerShell 5.1 (service
+             entries, IP addresses, profile attributes). After a fatal error
+             the summary shows INCOMPLETE instead of PASSED.
 #>
 [CmdletBinding()]
 param(
@@ -343,7 +352,7 @@ param(
     [string]$LogTarget = 'Screen'
 )
 
-$ScriptVersion = '1.7.0'
+$ScriptVersion = '1.7.1'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -612,9 +621,9 @@ function Compare-IPSets {
         }
 
         # IP addresses (order-insensitive)
-        $srcIPList = if ($src.PSObject.Properties['ip_addresses'] -and $null -ne $src.ip_addresses) { @($src.ip_addresses) } else { @() }
+        $srcIPList = @(if ($src.PSObject.Properties['ip_addresses'] -and $null -ne $src.ip_addresses) { $src.ip_addresses })
         $srcIPs = @($srcIPList | Where-Object { $null -ne $_ } | Sort-Object)
-        $dstIPList = if ($dst.PSObject.Properties['ip_addresses'] -and $null -ne $dst.ip_addresses) { @($dst.ip_addresses) } else { @() }
+        $dstIPList = @(if ($dst.PSObject.Properties['ip_addresses'] -and $null -ne $dst.ip_addresses) { $dst.ip_addresses })
         $dstIPs = @($dstIPList | Where-Object { $null -ne $_ } | Sort-Object)
         $added = $dstIPs | Where-Object { $_ -notin $srcIPs }
         $removed = $srcIPs | Where-Object { $_ -notin $dstIPs }
@@ -678,8 +687,8 @@ function Compare-Services {
         # protocol number and (for nested entries) the referenced service with
         # renamed service Ids translated. Compared as sorted lists, so entry
         # order does not matter.
-        $srcEntries = if ($src.PSObject.Properties['service_entries'] -and $null -ne $src.service_entries) { @($src.service_entries) } else { @() }
-        $dstEntries = if ($dst.PSObject.Properties['service_entries'] -and $null -ne $dst.service_entries) { @($dst.service_entries) } else { @() }
+        $srcEntries = @(if ($src.PSObject.Properties['service_entries'] -and $null -ne $src.service_entries) { $src.service_entries })
+        $dstEntries = @(if ($dst.PSObject.Properties['service_entries'] -and $null -ne $dst.service_entries) { $dst.service_entries })
         $canon = foreach ($side in 'src', 'dst') {
             $list = if ($side -eq 'src') { $srcEntries } else { $dstEntries }
             , @($list | Where-Object { $null -ne $_ } | ForEach-Object {
@@ -719,8 +728,8 @@ function Compare-Services {
             }
         }
 
-        $srcEntries = if ($src.PSObject.Properties['service_entries'] -and $null -ne $src.service_entries) { @($src.service_entries) } else { @() }
-        $dstEntries = if ($dst.PSObject.Properties['service_entries'] -and $null -ne $dst.service_entries) { @($dst.service_entries) } else { @() }
+        $srcEntries = @(if ($src.PSObject.Properties['service_entries'] -and $null -ne $src.service_entries) { $src.service_entries })
+        $dstEntries = @(if ($dst.PSObject.Properties['service_entries'] -and $null -ne $dst.service_entries) { $dst.service_entries })
         $srcMembers = @($srcEntries | Where-Object { $null -ne $_ -and $_.PSObject.Properties['nested_service_path'] } | ForEach-Object {
                 $p = "$($_.nested_service_path)"
                 if ($p -match '^(.*/services/)([^/]+)$' -and $sMap.ContainsKey($Matches[2])) { "$($Matches[1])$($sMap[$Matches[2]])" } else { $p }
@@ -791,7 +800,7 @@ function Compare-Groups {
         # Process each expression: skip nulls/ConjunctionOperators, unpack NestedExpressions,
         # collect everything else as a leaf.
         $srcLeaves = @()
-        $srcQueue = if ($src.PSObject.Properties['expression'] -and $null -ne $src.expression) { @($src.expression | Where-Object { $null -ne $_ }) } else { @() }
+        $srcQueue = @(if ($src.PSObject.Properties['expression'] -and $null -ne $src.expression) { $src.expression | Where-Object { $null -ne $_ } })
         for ($qi = 0; $qi -lt $srcQueue.Count; $qi++) {
             $e = $srcQueue[$qi]
             if ($null -eq $e) { continue }
@@ -806,7 +815,7 @@ function Compare-Groups {
         }
 
         $dstLeaves = @()
-        $dstQueue = if ($dst.PSObject.Properties['expression'] -and $null -ne $dst.expression) { @($dst.expression | Where-Object { $null -ne $_ }) } else { @() }
+        $dstQueue = @(if ($dst.PSObject.Properties['expression'] -and $null -ne $dst.expression) { $dst.expression | Where-Object { $null -ne $_ } })
         for ($qi = 0; $qi -lt $dstQueue.Count; $qi++) {
             $e = $dstQueue[$qi]
             if ($null -eq $e) { continue }
@@ -1022,19 +1031,19 @@ function Compare-Profiles {
 
         # Compare attributes (order-insensitive).
         # Each attribute has a 'key' and a 'value' array. Build canonical key=value strings and compare as sets.
-        $srcAttrs = if ($src.PSObject.Properties['attributes'] -and $null -ne $src.attributes) { @($src.attributes) } else { @() }
-        $dstAttrs = if ($dst.PSObject.Properties['attributes'] -and $null -ne $dst.attributes) { @($dst.attributes) } else { @() }
+        $srcAttrs = @(if ($src.PSObject.Properties['attributes'] -and $null -ne $src.attributes) { $src.attributes })
+        $dstAttrs = @(if ($dst.PSObject.Properties['attributes'] -and $null -ne $dst.attributes) { $dst.attributes })
 
         $srcAttrKeys = @($srcAttrs | ForEach-Object {
                 $k = if ($_.PSObject.Properties['key']) { $_.key } else { '' }
-                $vList = if ($_.PSObject.Properties['value'] -and $null -ne $_.value) { @($_.value) } else { @() }
+                $vList = @(if ($_.PSObject.Properties['value'] -and $null -ne $_.value) { $_.value })
                 $v = ($vList | Sort-Object) -join ','
                 "$k=$v"
             } | Sort-Object)
 
         $dstAttrKeys = @($dstAttrs | ForEach-Object {
                 $k = if ($_.PSObject.Properties['key']) { $_.key } else { '' }
-                $vList = if ($_.PSObject.Properties['value'] -and $null -ne $_.value) { @($_.value) } else { @() }
+                $vList = @(if ($_.PSObject.Properties['value'] -and $null -ne $_.value) { $_.value })
                 $v = ($vList | Sort-Object) -join ','
                 "$k=$v"
             } | Sort-Object)
@@ -1331,6 +1340,9 @@ catch {
 finally {
     # Totals (same calculation as the HTML report)
     $totals = Get-ComparisonTotals
+    # A run that stopped on an error compared only part of the objects: never
+    # report that as PASSED.
+    if ($fatal) { $totals.Status = 'INCOMPLETE - stopped on an error, see above' }
     $statusIcon = switch ($totals.Status) { 'PASSED' { ' ✔' } 'PASSED WITH REVIEWS' { ' ⚠' } default { ' ✗' } }
 
     Write-Log "════════════════════════════════════════════" INFO
@@ -1342,7 +1354,7 @@ finally {
     }
     Write-Log ("  {0,-20} {1,8} {2,10} {3,12} {4,10} {5,8}" -f 'TOTAL', $totals.Match, $totals.Mismatch, $totals.MissingDst, $totals.MissingSrc, $totals.Review) INFO
     Write-Log "────────────────────────────────────────────" INFO
-    Write-Log " Overall status : $($totals.Status)$statusIcon" $(if ($totals.Status -eq 'ISSUES FOUND') { 'WARN' } else { 'SUCCESS' })
+    Write-Log " Overall status : $($totals.Status)$statusIcon" $(if ($fatal) { 'ERROR' } elseif ($totals.Status -eq 'ISSUES FOUND') { 'WARN' } else { 'SUCCESS' })
     if ($GroupReviewSet.Count -gt 0) {
         Write-Log " Groups in review list ($($GroupReviewSet.Count)):" INFO
         foreach ($groupId in ($GroupReviewSet.Keys | Sort-Object)) { Write-Log "  ~ $groupId" WARN }
