@@ -127,6 +127,21 @@
     columns. When provided, source rule IDs are translated to their renamed
     counterparts (per policy) before being looked up on the destination.
 
+.PARAMETER SegmentMappingFile
+    Path to a CSV that maps source segment IDs to destination segment IDs,
+    for segments that exist under a different ID on the destination (for
+    example networks extended with HCX Network Extension, which creates its
+    own segment on the destination). Columns SourceId and TargetId (comma or
+    semicolon separated, as Excel saves it); rows with an empty TargetId are
+    skipped. When provided, segment paths on the source side
+    (/infra/segments/<id> and /infra/tier-1s/<t1>/segments/<id>, including
+    paths below a segment such as /ports/<port>) are translated to
+    /infra/segments/<TargetId> before comparing group path expressions and
+    the source, destination and applied-to (scope) lists of rules and the
+    applied-to (scope) of policies, so a
+    segment path that was corrected on purpose no longer shows as MISMATCH.
+    Matches what Update-NSXSegmentPaths.ps1 writes from the same file.
+
 .EXAMPLE
     .\Compare-NSX-Migration.ps1 -SourceNSX nsx4.corp.local -DestNSX nsx9.corp.local `
         -CompareServices $true -CompareGroups $true -CompareProfiles $true -ComparePolicies $true
@@ -147,9 +162,17 @@
         -ServiceMappingFile .\NSX_DFW_Export\NSX_Services_id_mapping.csv `
         -OutputFolder C:\Reports\Migration -LogTarget Both
 
+.EXAMPLE
+    # Networks extended with HCX: segment paths were rewritten to the
+    # destination segments with segment_map.csv, so translate them here too
+    .\Compare-NSX-Migration.ps1 -SourceNSX nsx4.corp.local -DestNSX nsx9.corp.local `
+        -CompareGroups $true -ComparePolicies $true `
+        -GroupMappingFile .\NSX_DFW_Export\NSX_Groups_id_mapping.csv `
+        -SegmentMappingFile .\segment_map.csv
+
 .NOTES
     Requires NSX-Common.ps1 in the same folder.
-    Version : 1.7.1
+    Version : 1.8.0
     Changelog:
       1.0.0  Initial release.
       1.0.1  Fixed Build-Map: replaced $_ with $obj inside foreach loop ($_ is
@@ -322,6 +345,13 @@
              list counting as $null in Windows PowerShell 5.1 (service
              entries, IP addresses, profile attributes). After a fatal error
              the summary shows INCOMPLETE instead of PASSED.
+      1.8.0  New -SegmentMappingFile (SourceId/TargetId CSV, the same file
+             Update-NSXSegmentPaths.ps1 uses): source segment paths in group
+             path expressions, rule source/destination/scope lists and
+             policy scope are
+             translated to the destination segment before comparing, so
+             groups and rules whose segment path was corrected on purpose
+             (HCX-extended networks) are a MATCH instead of a MISMATCH.
 #>
 [CmdletBinding()]
 param(
@@ -343,6 +373,7 @@ param(
     [string]$PolicyMappingFile  = '',
     [string]$RuleMappingFile    = '',
     [string]$GroupReviewList    = '',
+    [string]$SegmentMappingFile = '',
 
     # Connection and logging
     [pscredential]$SourceCredential,
@@ -352,7 +383,7 @@ param(
     [string]$LogTarget = 'Screen'
 )
 
-$ScriptVersion = '1.7.1'
+$ScriptVersion = '1.8.0'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -374,6 +405,7 @@ $ServiceIdMap   = @{}   # oldId -> newId for services and service groups
 $PolicyIdMap    = @{}   # oldId -> newId for policies
 $RuleIdMap      = @{}   # policyId -> @{ oldRuleId -> newRuleId }
 $GroupReviewSet = @{}   # source group IDs whose MISMATCH is downgraded to REVIEW
+$SegmentIdMap   = @{}   # source segment id -> destination segment id (-SegmentMappingFile)
 
 # ─────────────────────────────────────────────────────────────
 # STATISTICS & FINDINGS COLLECTION
@@ -436,6 +468,37 @@ function Import-RuleIdMapping {
         }
     }
     Write-Log "  [$Label] Loaded $total rule ID mapping(s) across $($map.Count) policy/policies from $(Split-Path $FilePath -Leaf)" INFO
+    return $map
+}
+
+# Load the segment mapping (SourceId -> TargetId). Excel in some locales saves
+# CSV with ';', so the delimiter is taken from the header line. Rows without a
+# TargetId are skipped; a source mapped to two different targets is refused.
+function Import-SegmentMapping {
+    param([string]$FilePath)
+    $map = @{}
+    if (-not $FilePath) { return $map }
+    if (-not (Test-Path $FilePath)) {
+        Write-Log "[Segments] Mapping file not found: $FilePath - segment path translation disabled." WARN
+        return $map
+    }
+    $header = Get-Content -Path $FilePath -Encoding UTF8 -TotalCount 1
+    $delim  = if ($header -notmatch ',' -and $header -match ';') { ';' } else { ',' }
+    $rows   = @(Import-Csv -Path $FilePath -Encoding UTF8 -Delimiter $delim)
+    if ($rows.Count -gt 0 -and -not ($rows[0].PSObject.Properties['SourceId'] -and $rows[0].PSObject.Properties['TargetId'])) {
+        throw "[Segments] $(Split-Path $FilePath -Leaf) needs the columns SourceId and TargetId."
+    }
+    $skipped = 0
+    foreach ($row in $rows) {
+        $s = "$($row.SourceId)".Trim(); $t = "$($row.TargetId)".Trim()
+        if (-not $s) { continue }
+        if (-not $t) { $skipped++; continue }
+        if ($map.ContainsKey($s) -and $map[$s] -ne $t) {
+            throw "[Segments] Source segment '$s' is mapped to both '$($map[$s])' and '$t'."
+        }
+        $map[$s] = $t
+    }
+    Write-Log "  [Segments] Loaded $($map.Count) segment mapping(s) from $(Split-Path $FilePath -Leaf)$(if ($skipped) { " ($skipped row(s) without TargetId skipped)" })" INFO
     return $map
 }
 
@@ -779,6 +842,9 @@ function Compare-Groups {
     $dstMap = New-ObjectMap $dstObjs
     Write-Log "  Source: $($srcMap.Count) custom Groups  |  Destination: $($dstMap.Count) custom Groups" INFO
 
+    # Captured by GetNewClosure(): the closure can't see script-scope variables.
+    $segMap = $SegmentIdMap
+
     $compareFunc = {
         param($src, $dst, $dstId, $idMap)
         $diffs = @()
@@ -833,7 +899,12 @@ function Compare-Groups {
         $srcAllPaths = @($srcLeaves | Where-Object { $null -ne $_ -and $_.PSObject.Properties['resource_type'] -and $_.resource_type -eq 'PathExpression' } | ForEach-Object {
                 if ($_.PSObject.Properties['paths']) { $_.paths }
             } | ForEach-Object {
-                if ($_ -match '^(.*/)([^/]+)$') {
+                # Segment paths: translate with -SegmentMappingFile, the way
+                # Update-NSXSegmentPaths.ps1 rewrote them for the import.
+                if ($segMap.Count -gt 0 -and $_ -match '^(?:/infra/tier-1s/[^/]+|/infra)/segments/([^/]+)(/.*)?$' -and $segMap.ContainsKey($Matches[1])) {
+                    "/infra/segments/$($segMap[$Matches[1]])$($Matches[2])"
+                }
+                elseif ($_ -match '^(.*/)([^/]+)$') {
                     $mappedId = if ($idMap -and $idMap.ContainsKey($Matches[2])) { $idMap[$Matches[2]] } else { $Matches[2] }
                     "$($Matches[1])$mappedId"
                 }
@@ -905,6 +976,7 @@ function Compare-Policies {
     # Local copies so .GetNewClosure() captures them
     $gMap = $GroupIdMap
     $sMap = $ServiceIdMap
+    $segMap = $SegmentIdMap
 
     $polCompare = {
         param($src, $dst, $dstId)
@@ -921,7 +993,9 @@ function Compare-Policies {
         # Applied-to (scope) with renamed group Ids translated
         $sv = @(@(if ($src.PSObject.Properties['scope'] -and $null -ne $src.scope) { $src.scope }) | ForEach-Object {
                 $p = "$_"
-                if ($p -match '^(.*/groups/)([^/]+)$' -and $gMap.ContainsKey($Matches[2])) { "$($Matches[1])$($gMap[$Matches[2]])" } else { $p }
+                if ($p -match '^(.*/groups/)([^/]+)$' -and $gMap.ContainsKey($Matches[2])) { "$($Matches[1])$($gMap[$Matches[2]])" }
+                elseif ($segMap.Count -gt 0 -and $p -match '^(?:/infra/tier-1s/[^/]+|/infra)/segments/([^/]+)(/.*)?$' -and $segMap.ContainsKey($Matches[1])) { "/infra/segments/$($segMap[$Matches[1]])$($Matches[2])" }
+                else { $p }
             } | Sort-Object)
         $dv = @(@(if ($dst.PSObject.Properties['scope'] -and $null -ne $dst.scope) { $dst.scope }) | ForEach-Object { "$_" } | Sort-Object)
         if (($sv -join ',') -ne ($dv -join ',')) { $diffs += "scope: '$($sv -join ', ')' → '$($dv -join ', ')'" }
@@ -956,6 +1030,7 @@ function Compare-Policies {
                     $p = "$_"
                     if ($p -match '^(.*/groups/)([^/]+)$' -and $gMap.ContainsKey($Matches[2])) { "$($Matches[1])$($gMap[$Matches[2]])" }
                     elseif ($p -match '^(.*/services/)([^/]+)$' -and $sMap.ContainsKey($Matches[2])) { "$($Matches[1])$($sMap[$Matches[2]])" }
+                    elseif ($segMap.Count -gt 0 -and $p -match '^(?:/infra/tier-1s/[^/]+|/infra)/segments/([^/]+)(/.*)?$' -and $segMap.ContainsKey($Matches[1])) { "/infra/segments/$($segMap[$Matches[1]])$($Matches[2])" }
                     else { $p }
                 } | Sort-Object)
             $dv = @(@(if ($dst.PSObject.Properties[$listField] -and $null -ne $dst.$listField) { $dst.$listField }) | ForEach-Object { "$_" } | Sort-Object)
@@ -1290,6 +1365,7 @@ if ($GroupMappingFile)   { $GroupIdMap   = Import-IdMapping     -FilePath $Group
 if ($ServiceMappingFile) { $ServiceIdMap = Import-IdMapping     -FilePath $ServiceMappingFile -Label 'Services' }
 if ($PolicyMappingFile)  { $PolicyIdMap  = Import-IdMapping     -FilePath $PolicyMappingFile  -Label 'Policies' }
 if ($RuleMappingFile)    { $RuleIdMap    = Import-RuleIdMapping -FilePath $RuleMappingFile    -Label 'Rules' }
+if ($SegmentMappingFile) { $SegmentIdMap = Import-SegmentMapping -FilePath $SegmentMappingFile }
 if ($GroupReviewList) {
     if (-not (Test-Path $GroupReviewList)) {
         Write-Log "Group review list file not found: $GroupReviewList - review list disabled." WARN
@@ -1314,6 +1390,7 @@ Write-NSXBanner -Title 'NSX DFW MIGRATION VALIDATION' -Details ([ordered]@{
         'Service mapping' = $(if ($ServiceMappingFile) { $ServiceMappingFile } else { $none })
         'Policy mapping'  = $(if ($PolicyMappingFile)  { $PolicyMappingFile }  else { $none })
         'Rule mapping'    = $(if ($RuleMappingFile)    { $RuleMappingFile }    else { $none })
+        'Segment mapping' = $(if ($SegmentMappingFile) { "$SegmentMappingFile - $($SegmentIdMap.Count) segment(s)" } else { '(none - segment paths compared as they are)' })
         'Review list'     = $(if ($GroupReviewList) { "$(Split-Path $GroupReviewList -Leaf) - $($GroupReviewSet.Count) group(s)" } else { '(none)' })
     })
 Write-Log " NOTE: System-owned objects are EXCLUDED from all comparisons." INFO
