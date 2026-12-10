@@ -42,9 +42,11 @@
       1.0.1  Fix: with -WhatIf the log file was not written (Add-Content and
              New-Item honour the caller's $WhatIfPreference); both now run
              with -WhatIf:$false -Confirm:$false.
+      1.0.2  Write-NSXSummary logs a count whose label contains 'warning' as
+             WARN when it is above 0 (used for 'Sequence warnings', issue #5).
 #>
 
-$NSXCommonVersion = '1.0.1'
+$NSXCommonVersion = '1.0.2'
 
 # ═════════════════════════════════════════════════════════════
 # CONSTANTS
@@ -149,7 +151,8 @@ function Write-NSXBanner {
 function Write-NSXSummary {
     <# Prints the end-of-run summary. Each entry is "Label = count".
        A label containing 'error' is logged as ERROR when its count is above 0,
-       a label containing 'skip' or 'not found' as WARN; all others as INFO.
+       a label containing 'skip', 'not found' or 'warning' as WARN; all others
+       as INFO.
        -Footer lines are logged after the counts. #>
     param(
         [Parameter(Mandatory)][string]$Title,
@@ -166,7 +169,7 @@ function Write-NSXSummary {
         $level = 'INFO'
         if ($value -is [int] -and $value -gt 0) {
             if ("$k" -match 'error')             { $level = 'ERROR' }
-            elseif ("$k" -match 'skip|not found') { $level = 'WARN' }
+            elseif ("$k" -match 'skip|not found|warning') { $level = 'WARN' }
         }
         Write-Log ("  {0} : {1}" -f "$k".PadRight($width), $value) $level
     }

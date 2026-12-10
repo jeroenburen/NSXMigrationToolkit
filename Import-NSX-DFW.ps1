@@ -96,6 +96,15 @@
     Requires NSX-Common.ps1 in the same folder.
     Exit code: 0 = success, 1 = fatal error, 2 = finished with errors.
 
+    Policy sequence numbers: policies are imported with their SOURCE
+    sequence_number. When the source already had duplicates (common after an
+    NSX-V to NSX-T migration), or a number is already used by another policy
+    on the destination, NSX shows "Duplicate sequence numbers for policies
+    detected". The import warns about both before it starts (also with
+    -WhatIf); fix them afterwards with "Revise Sequence Numbers" in the NSX UI.
+    Compare-NSX-Migration.ps1 compares the order of the policies, not the raw
+    numbers, so revising them does not cause mismatches.
+
     Changelog:
       1.0.0  Initial release.
       1.1.0  Added $ScriptVersion variable and startup version log line.
@@ -118,6 +127,11 @@
              PathExpressions inside nested expressions); new -Credential and
              -<Type>Csv parameters for unattended runs; credentials and
              connectivity are checked before the file dialogs; exit codes 0/1/2.
+      1.10.0 Issue #5: before the policies are imported, warn about
+             duplicate sequence numbers in the policies CSV (per category) and
+             about numbers that another policy on the destination already
+             uses. Read-only, also under -WhatIf; counted in the summary as
+             'Sequence warnings'. Help explains the behaviour.
 #>
 
 [CmdletBinding(SupportsShouldProcess)]
@@ -156,7 +170,7 @@ param(
     [string]$LogTarget = 'Screen'
 )
 
-$ScriptVersion = '1.9.0'
+$ScriptVersion = '1.10.0'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -167,7 +181,7 @@ Initialize-NSXLog -ScriptPath $PSCommandPath
 # ─────────────────────────────────────────────────────────────
 # STATISTICS
 # ─────────────────────────────────────────────────────────────
-$Stats = @{ IPSets = 0; Services = 0; ServiceGroups = 0; Groups = 0; Profiles = 0; Policies = 0; Rules = 0; Tags = 0; TagErrors = 0; Skipped = 0; Errors = 0 }
+$Stats = @{ IPSets = 0; Services = 0; ServiceGroups = 0; Groups = 0; Profiles = 0; Policies = 0; Rules = 0; SequenceWarnings = 0; Tags = 0; TagErrors = 0; Skipped = 0; Errors = 0 }
 
 # CSV file per object type, filled in by the upfront file selection in MAIN
 $Script:CsvPath_IPSets        = $null
@@ -370,6 +384,64 @@ function Import-Profiles {
     }
 }
 
+function Test-PolicySequenceNumber {
+    <# Warns, before anything is imported, about policy sequence numbers that
+       will be duplicated on the destination (issue #5). Import-Policies
+       PATCHes every policy with its SOURCE sequence_number, and NSX orders
+       the policies of a category by that number. A duplicate makes the NSX UI
+       show "Duplicate sequence numbers for policies detected".
+         1. Duplicates inside the policies CSV (same Category and SequenceNumber),
+            e.g. left over from an NSX-V to NSX-T migration.
+         2. CSV policies whose Category + SequenceNumber is already used by a
+            DIFFERENT policy on the destination (read once). A policy with the
+            same Id is not a clash: it is overwritten or skipped.
+       Read-only: it also runs under -WhatIf and never changes what is
+       imported. Returns the number of warnings. #>
+    param([object[]]$PolicyRows)
+
+    Write-Log "  Checking policy sequence numbers..." INFO
+    $warnings = 0
+    $keyOf = { param($category, $seq) "$category`0$seq" }
+
+    # 1. Duplicates inside the CSV
+    $dupes = @($PolicyRows | Group-Object { & $keyOf (Get-SafeProp $_ 'Category') (Get-SafeProp $_ 'SequenceNumber') } |
+            Where-Object { $_.Count -gt 1 })
+    foreach ($d in $dupes) {
+        $first = $d.Group[0]
+        Write-Log ("  ⚠ Sequence number {0} is used by {1} policies in category '{2}' in the CSV: {3}" -f `
+                (Get-SafeProp $first 'SequenceNumber'), $d.Count, (Get-SafeProp $first 'Category'), (($d.Group | ForEach-Object { $_.Id }) -join ', ')) WARN
+        $warnings++
+    }
+
+    # 2. Clashes with policies that already exist on the destination
+    $csvIds = @{}
+    foreach ($r in $PolicyRows) { $csvIds[$r.Id] = $true }
+    $dstByKey = @{}
+    foreach ($p in (Get-NSXAllPages -Path "/policy/api/v1/infra/domains/$DomainId/security-policies")) {
+        if ($csvIds.ContainsKey($p.id)) { continue }
+        $k = & $keyOf (Get-SafeProp $p 'category') (Get-SafeProp $p 'sequence_number')
+        if (-not $dstByKey.ContainsKey($k)) { $dstByKey[$k] = @() }
+        $dstByKey[$k] += $p.id
+    }
+    foreach ($r in $PolicyRows) {
+        $k = & $keyOf (Get-SafeProp $r 'Category') (Get-SafeProp $r 'SequenceNumber')
+        if ($dstByKey.ContainsKey($k)) {
+            Write-Log ("  ⚠ Policy '{0}' keeps sequence number {1} in category '{2}', which the destination already uses for: {3}" -f `
+                    $r.Id, (Get-SafeProp $r 'SequenceNumber'), (Get-SafeProp $r 'Category'), ($dstByKey[$k] -join ', ')) WARN
+            $warnings++
+        }
+    }
+
+    if ($warnings -gt 0) {
+        Write-Log "  $warnings sequence number warning(s). The import continues with the source numbers, so NSX will show 'Duplicate sequence numbers for policies detected'." WARN
+        Write-Log "  Afterwards use 'Revise Sequence Numbers' in the NSX UI, or change SequenceNumber and sequence_number (RawJson) in the policies CSV before importing." WARN
+    }
+    else {
+        Write-Log "  No duplicate policy sequence numbers." SUCCESS
+    }
+    return $warnings
+}
+
 # ═════════════════════════════════════════════════════════════
 # 5. IMPORT DFW POLICIES & RULES
 # ═════════════════════════════════════════════════════════════
@@ -382,6 +454,9 @@ function Import-Policies {
     $ruleRows    = Read-CsvFile -Path $ruleCsvPath -Label 'DFW Rules'
 
     if (-not $policyRows) { return }
+
+    # Pre-flight: warn about duplicate sequence numbers (read-only)
+    $Stats.SequenceWarnings += Test-PolicySequenceNumber -PolicyRows $policyRows
 
     $rulesByPolicy = @{}
     foreach ($rRow in $ruleRows) {
@@ -548,6 +623,7 @@ finally {
             'Rules imported'      = $Stats.Rules
             'VMs tagged'          = $Stats.Tags
             'Tag errors'          = $Stats.TagErrors
+            'Sequence warnings'   = $Stats.SequenceWarnings
             'Skipped (conflicts)' = $Stats.Skipped
             'Errors'              = $Stats.Errors
         }) -Footer @("Next: .\Compare-NSX-Migration.ps1 (step 4) to validate the migration")

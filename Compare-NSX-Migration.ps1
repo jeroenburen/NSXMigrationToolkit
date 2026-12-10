@@ -44,6 +44,12 @@
       ✗ MISSING_DST  - object exists on source but is absent from destination
       ✗ MISSING_SRC  - object exists on destination but absent from source (extra/unexpected)
 
+    DFW policies are compared on their ORDER within each category, not on the
+    raw sequence_number: the numbers differ after "Revise Sequence Numbers"
+    in the NSX UI, or when an imported number clashed on the destination,
+    without changing the order. Policies with the same number on the source
+    may be in either order on the destination.
+
     A full HTML report and a CSV findings file are written to the output folder so you can
     present the results to your customer.
 
@@ -172,7 +178,7 @@
 
 .NOTES
     Requires NSX-Common.ps1 in the same folder.
-    Version : 1.8.0
+    Version : 1.9.0
     Changelog:
       1.0.0  Initial release.
       1.0.1  Fixed Build-Map: replaced $_ with $obj inside foreach loop ($_ is
@@ -352,6 +358,14 @@
              translated to the destination segment before comparing, so
              groups and rules whose segment path was corrected on purpose
              (HCX-extended networks) are a MATCH instead of a MISMATCH.
+      1.9.0  Issue #5: policies are compared on their ORDER within each
+             category (Get-PolicyOrderIssue) instead of the raw
+             sequence_number, so "Revise Sequence Numbers" on the destination
+             no longer turns every renumbered policy into a MISMATCH. Equal
+             numbers on the source impose no order; a policy that moved
+             relative to another one, or ties with it on the destination
+             where the source had an order, is a MISMATCH that names the
+             other policy.
 #>
 [CmdletBinding()]
 param(
@@ -383,7 +397,7 @@ param(
     [string]$LogTarget = 'Screen'
 )
 
-$ScriptVersion = '1.8.0'
+$ScriptVersion = '1.9.0'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -955,6 +969,64 @@ function Compare-Groups {
     Write-Log "  Security Groups result: $($c.Match) match | $($c.Mismatch) mismatch | $($c.MissingDst) missing on dst | $($c.MissingSrc) extra on dst | $($c.Review) review" INFO
 }
 
+function Get-PolicyOrderIssue {
+    <# Compares the ORDER of the policies within each category instead of the
+       raw sequence_number (issue #5). NSX evaluates the policies of a category
+       in sequence_number order; the numbers themselves change when an
+       imported number clashed on the destination, or after "Revise Sequence
+       Numbers" in the NSX UI, without changing the order.
+
+       Only policies that exist on both sides in the same category count (a
+       category difference is reported on its own). For every pair of them
+       the destination must keep the source order:
+         - equal numbers on the SOURCE impose no order, so the destination may
+           order them either way (that is what "Revise" does with duplicates);
+         - equal numbers on the DESTINATION where the source had an order are
+           reported: the order on the destination is then undefined.
+
+       Returns a hashtable: source policy Id -> mismatch detail, for the
+       policies whose order differs. #>
+    param([hashtable]$SrcPolMap, [hashtable]$DstPolMap)
+
+    $pairs = foreach ($srcId in $SrcPolMap.Keys) {
+        $dstId = Resolve-Id -Id $srcId -IdMap $PolicyIdMap
+        if (-not $DstPolMap.ContainsKey($dstId)) { continue }
+        $s = $SrcPolMap[$srcId]
+        $d = $DstPolMap[$dstId]
+        $category = "$(Get-SafeProp $s 'category')"
+        if ($category -ne "$(Get-SafeProp $d 'category')") { continue }
+        [PSCustomObject]@{
+            SrcId    = $srcId
+            DstId    = $dstId
+            Category = $category
+            SrcSeq   = [long](Get-SafeProp $s 'sequence_number')
+            DstSeq   = [long](Get-SafeProp $d 'sequence_number')
+        }
+    }
+
+    $issues = @{}
+    foreach ($group in @($pairs | Group-Object Category)) {
+        $list = @($group.Group)
+        foreach ($a in $list) {
+            $wrong = foreach ($b in $list) {
+                if ($b.SrcId -eq $a.SrcId) { continue }
+                $srcOrder = [math]::Sign($a.SrcSeq - $b.SrcSeq)
+                $dstOrder = [math]::Sign($a.DstSeq - $b.DstSeq)
+                if ($srcOrder -eq 0 -or $srcOrder -eq $dstOrder) { continue }
+                $was = if ($srcOrder -lt 0) { 'before' } else { 'after' }
+                $now = switch ($dstOrder) { -1 { 'before' } 1 { 'after' } default { 'tied with' } }
+                "$now '$($b.DstId)' (was $was)"
+            }
+            if ($wrong) {
+                $shown = @($wrong | Select-Object -First 3)
+                $more  = if (@($wrong).Count -gt 3) { " and $(@($wrong).Count - 3) more" } else { '' }
+                $issues[$a.SrcId] = "order in category '$($a.Category)': now $($shown -join ', ')$more [sequence_number $($a.SrcSeq) → $($a.DstSeq)]"
+            }
+        }
+    }
+    return $issues
+}
+
 # --------------------------------------------------------------------------------
 # 4. COMPARE DFW POLICIES & RULES
 # --------------------------------------------------------------------------------
@@ -977,6 +1049,7 @@ function Compare-Policies {
     $gMap = $GroupIdMap
     $sMap = $ServiceIdMap
     $segMap = $SegmentIdMap
+    $orderIssues = Get-PolicyOrderIssue -SrcPolMap $srcPolMap -DstPolMap $dstPolMap
 
     $polCompare = {
         param($src, $dst, $dstId)
@@ -986,10 +1059,12 @@ function Compare-Policies {
         if (-not $dstId -or $src.id -eq $dstId) {
             if ($src.display_name -ne $dst.display_name) { $diffs += "display_name: '$($src.display_name)' → '$($dst.display_name)'" }
         }
-        foreach ($f in @('category', 'sequence_number', 'stateful', 'tcp_strict')) {
+        foreach ($f in @('category', 'stateful', 'tcp_strict')) {
             $sv = if ($src.PSObject.Properties[$f]) { $src.$f } else { $null }; $dv = if ($dst.PSObject.Properties[$f]) { $dst.$f } else { $null }
             if ("$sv" -ne "$dv") { $diffs += "${f}: '$sv' → '$dv'" }
         }
+        # The ORDER within the category, not the raw sequence_number (issue #5)
+        if ($orderIssues.ContainsKey($src.id)) { $diffs += $orderIssues[$src.id] }
         # Applied-to (scope) with renamed group Ids translated
         $sv = @(@(if ($src.PSObject.Properties['scope'] -and $null -ne $src.scope) { $src.scope }) | ForEach-Object {
                 $p = "$_"
